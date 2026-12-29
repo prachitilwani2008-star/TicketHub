@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | **Type** | Full-stack web application |
-| **Status** | In progress: event discovery UI and authentication are underway |
+| **Status** | MVP complete: event discovery, reservation, QR tickets, check-in, and registration management |
 | **Stack** | React, Node.js/Express, PostgreSQL (`pg`) |
 | **Live demo** | _coming on Day 14_ |
 | **Demo video** | _coming on Day 15_ |
@@ -18,7 +18,7 @@ Event photography credits and license links are in [`client/public/IMAGE-CREDITS
 
 **The problem.** College fests and local events often share details across messages, forms, and social posts. Attendees can miss reliable event information, while organizers must maintain reservation lists manually and risk accepting more reservations than their event can hold.
 
-**The solution.** Tixora puts event discovery and reservations in one place. An organizer publishes an event with a limited ticket quantity. An attendee reserves tickets and receives a booking reference and, later in the roadmap, a QR ticket. The booking flow checks availability so reservations respect event capacity.
+**The solution.** Tixora puts event discovery and reservations in one place. An organizer publishes an event with a limited ticket quantity. An attendee reserves tickets, receives a booking reference and QR ticket, and presents it at the event. The booking flow checks availability so reservations respect event capacity.
 
 **What makes it useful.**
 - Seats can't be oversold, because stock is reduced in a single atomic database operation.
@@ -98,6 +98,19 @@ All event-management routes require an organizer JWT in the `Authorization: Bear
 
 Create an event with JSON fields `title`, `description`, `venue`, `city`, `startsAt`, and `ticketCapacity`. Optional fields are `ticketPrice` (defaults to free), `imageUrl`, and `status` (`draft` by default; organisers can publish or return it to draft). Updates accept any subset of those fields. Event creation and ticket-capacity setup are saved together in a database transaction.
 
+### Booking and check-in APIs (Days 9–14)
+
+| Method | Endpoint | Access | Purpose |
+|---|---|---|---|
+| `GET` | `/api/events` | Public | Browse published future events; accepts search, city, category, and price filters |
+| `GET` | `/api/events/:eventId/ticket-types` | Public | Show bookable ticket types and live availability |
+| `POST` | `/api/bookings` | Attendee | Reserve 1–10 tickets in a capacity-safe transaction |
+| `GET` | `/api/bookings` | Attendee | View owned bookings and individual QR-ticket details |
+| `POST` | `/api/organizer/check-in` | Organizer | Verify a QR token and atomically mark a ticket as used |
+| `GET` | `/api/organizer/events/:eventId/registrations` | Organizer who owns the event | View registrations and check-in counts |
+
+The booking endpoint locks the event and ticket type while availability is checked and updated. The check-in endpoint locks the ticket before it marks it used, so repeated scans are rejected.
+
 ---
 
 ## 5. Architecture
@@ -154,12 +167,10 @@ Tixora/
 | PostgreSQL | Relational database, with transactions for safe booking |
 | node-postgres (`pg`) | PostgreSQL connection pool and SQL queries |
 | bcryptjs, jsonwebtoken | Password hashing and signed, expiring access tokens |
-| zod | Input validation |
-| React (Vite), React Router | Frontend UI and routing |
-| axios | API calls from the frontend |
+| React (Vite) | Frontend UI and client-side navigation |
+| Browser Fetch API | API calls from the frontend |
 | qrcode | QR generation |
-| Jest, Supertest | API tests |
-| Vercel, Render, Neon | Hosting for frontend, backend and database |
+| Supabase | Hosted PostgreSQL database used in development |
 | Git and GitHub | Version control, one commit every day |
 
 ---
@@ -186,11 +197,12 @@ Tixora/
 
 ## 8. Testing strategy
 
-- **API tests (Jest and Supertest):** signup and login, 401 without a token, role restrictions, event CRUD, and booking.
-- **Oversell test:** fire parallel booking requests for the last seats and confirm that stock never goes below zero.
-- **QR check-in:** a valid ticket can be checked in once; repeat scans are rejected.
-- **Validation and edge cases:** empty fields, negative quantity, duplicate email, past event dates, and booking an event that has sold out.
-- **Manual checks:** the full flow on desktop and phone before deployment.
+- Run `npm run build` in `client` to verify that the production frontend compiles.
+- Run `npm run db:check` in `server` to verify the database connection.
+- Check attendee signup/login, organizer event publishing, reservation, and My Tickets manually.
+- Try a quantity larger than availability and confirm the booking is refused.
+- Check in a QR ticket once, then retry it and confirm the duplicate scan is refused.
+- Confirm an organizer cannot see registrations or check in a ticket for an event they do not own.
 
 ## 9. Deployment plan
 
@@ -207,6 +219,12 @@ Tixora/
 _Updated as I build, in my own words:_
 
 - Day 1: Turning a vague idea into a problem statement, user roles, and an MVP I can finish in 15 days.
+- Day 10: Connecting the attendee booking form to an atomic reservation API and showing useful feedback when availability changes.
+- Day 11: Generating a separate unguessable token for every seat, then turning each token into a QR code.
+- Day 12: Grouping the booking reference and event information with individual scannable tickets in an attendee’s ticket wallet.
+- Day 13: Treating a QR code as a one-time ticket credential and using a transaction to stop duplicate entry.
+- Day 14: Giving organizers a clear registration list, totals, and real-time check-in status.
+- Day 15: Verifying the production build and documenting the full organizer-to-attendee journey.
 
 ## 11. Progress log
 
@@ -235,6 +253,31 @@ _Updated as I build, in my own words:_
 - Creates the event and its ticket capacity atomically
 - Validates event details, date, capacity, price, and optional image URL
 - Prevents capacity from being reduced below tickets already sold
+
+**Day 10: Attendee booking interface (implemented)**
+- Added ticket type and quantity selection to published event pages
+- Connected reservations to the protected booking API with clear loading, success, and error feedback
+- Shows the booking reference after a successful reservation and links to My Tickets
+
+**Day 11: QR ticket generation (implemented)**
+- Creates one unique UUID token for each reserved ticket inside the booking transaction
+- Returns ticket tokens only to the booking owner and renders each as a QR code in the client
+
+**Day 12: My Tickets (implemented)**
+- Added an attendee-only page with booking references, event details, ticket quantities, and individual QR codes
+- Added checked-in status display for tickets
+
+**Day 13: QR ticket check-in (implemented)**
+- Added an organizer-only check-in page with supported-browser camera scanning and a paste-code fallback
+- Checks ticket ownership before accepting it and uses a database lock to reject duplicate entry
+
+**Day 14: Registration management and UI polish (implemented)**
+- Added event-specific registration lists with attendee details, ticket totals, and check-in counts
+- Added responsive check-in and registration layouts, loading states, and clear API error messages
+
+**Day 15: Final verification and documentation (implemented)**
+- Verified the React production build, backend JavaScript syntax, and whitespace checks
+- Updated API documentation, feature status, testing steps, and project learning notes
 
 ## 12. Goal
 

@@ -76,7 +76,7 @@ export async function createBooking(request, response) {
     const ticketResultCreated = await client.query(
       `INSERT INTO tickets (booking_id, qr_token)
        SELECT $1, token::uuid FROM unnest($2::text[]) AS tokens(token)
-       RETURNING ticket_id`,
+       RETURNING ticket_id, qr_token`,
       [booking.booking_id, qrTokens],
     )
 
@@ -95,6 +95,7 @@ export async function createBooking(request, response) {
         totalPrice: Number(ticketType.price) * quantity,
         createdAt: booking.created_at,
         ticketsCreated: ticketResultCreated.rowCount,
+        tickets: ticketResultCreated.rows.map((ticket) => ({ id: ticket.ticket_id, qrToken: ticket.qr_token })),
       },
     })
   } catch (error) {
@@ -111,7 +112,9 @@ export async function listMyBookings(request, response) {
     `SELECT b.booking_id, b.booking_reference, b.status, b.quantity, b.created_at,
             e.event_id, e.title AS event_title, e.venue, e.city, e.starts_at,
             tt.name AS ticket_type, tt.price AS unit_price,
-            COUNT(t.ticket_id)::int AS ticket_count
+            COUNT(t.ticket_id)::int AS ticket_count,
+            COALESCE(json_agg(json_build_object('id', t.ticket_id, 'qrToken', t.qr_token, 'isUsed', t.is_used, 'checkedInAt', t.checked_in_at)
+              ORDER BY t.ticket_id) FILTER (WHERE t.ticket_id IS NOT NULL), '[]'::json) AS tickets
      FROM bookings b
      JOIN events e ON e.event_id = b.event_id
      JOIN ticket_types tt ON tt.ticket_type_id = b.ticket_type_id
@@ -138,6 +141,7 @@ export async function listMyBookings(request, response) {
       ticketType: booking.ticket_type,
       unitPrice: Number(booking.unit_price),
       ticketCount: booking.ticket_count,
+      tickets: booking.tickets,
       createdAt: booking.created_at,
     })),
   })

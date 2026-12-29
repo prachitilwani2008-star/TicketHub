@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import QRCode from 'qrcode'
 
 const events = [
   {
@@ -339,7 +340,10 @@ function getPage(pathname) {
   if (pathname === '/login') return 'login'
   if (pathname === '/signup') return 'signup'
   if (pathname === '/account') return 'account'
+  if (pathname === '/tickets') return 'tickets'
   if (pathname === '/organizer') return 'organizer'
+  if (pathname === '/organizer/check-in') return 'check-in'
+  if (/^\/organizer\/events\/\d+\/registrations$/.test(pathname)) return 'registrations'
   if (/^\/events\/(?:\d+|db-\d+)$/.test(pathname)) return 'event'
   return 'home'
 }
@@ -407,6 +411,7 @@ function App() {
   const [currentUser, setCurrentUser] = useState(null)
   const [sessionReady, setSessionReady] = useState(false)
   const [publicEvents, setPublicEvents] = useState([])
+  const [sessionToken, setSessionToken] = useState('')
 
   useEffect(() => {
     fetch('/api/events')
@@ -447,6 +452,7 @@ function App() {
       setSessionReady(true)
       return () => window.removeEventListener('popstate', handlePopState)
     }
+    setSessionToken(session.token || '')
 
     fetch('/api/auth/me', {
       headers: { Authorization: `Bearer ${session.token}` },
@@ -470,7 +476,18 @@ function App() {
   }, [currentUser, page, sessionReady])
 
   useEffect(() => {
-    if (!sessionReady || page !== 'organizer') return
+    if (!sessionReady || page !== 'tickets') return
+    if (!currentUser) {
+      window.history.replaceState({}, '', '/login')
+      setPage('login')
+    } else if (currentUser.role !== 'attendee') {
+      window.history.replaceState({}, '', '/account')
+      setPage('account')
+    }
+  }, [currentUser, page, sessionReady])
+
+  useEffect(() => {
+    if (!sessionReady || !['organizer', 'check-in', 'registrations'].includes(page)) return
     if (!currentUser) {
       window.history.replaceState({}, '', '/login')
       setPage('login')
@@ -483,12 +500,14 @@ function App() {
   function finishSignIn(session) {
     window.sessionStorage.setItem('tickethub-session', JSON.stringify(session))
     setCurrentUser(session.user)
+    setSessionToken(session.token)
     navigate('/account')
   }
 
   function signOut() {
     window.sessionStorage.removeItem('tickethub-session')
     setCurrentUser(null)
+    setSessionToken('')
     navigate('/')
   }
 
@@ -507,6 +526,7 @@ function App() {
             ? publicEvents.find((item) => item.id === `db-${window.location.pathname.match(/^\/events\/db-(\d+)$/)[1]}`)
             : events.find((item) => `/events/${item.id}` === window.location.pathname)}
           currentUser={currentUser}
+          token={sessionToken}
           onNavigate={navigate}
         />
       )}
@@ -520,9 +540,12 @@ function App() {
       {page === 'account' && currentUser && (
         <AccountPage user={currentUser} onNavigate={navigate} />
       )}
+      {page === 'tickets' && currentUser?.role === 'attendee' && <MyTicketsPage token={sessionToken} onNavigate={navigate} />}
       {page === 'organizer' && currentUser?.role === 'organizer' && (
         <OrganizerDashboard user={currentUser} onNavigate={navigate} />
       )}
+      {page === 'check-in' && currentUser?.role === 'organizer' && <CheckInPage onNavigate={navigate} />}
+      {page === 'registrations' && currentUser?.role === 'organizer' && <RegistrationsPage onNavigate={navigate} />}
 
       <Footer onNavigate={navigate} />
     </div>
@@ -966,6 +989,46 @@ function EventCard({ event, isSaved, onToggleSave, onSelect }) {
 }
 
 function EventDetailsPage({ event, currentUser, onNavigate }) {
+  const isDatabaseEvent = Boolean(event?.id?.startsWith('db-'))
+  const [ticketTypes, setTicketTypes] = useState([])
+  const [selectedTicket, setSelectedTicket] = useState('')
+  const [quantity, setQuantity] = useState(1)
+  const [bookingState, setBookingState] = useState({ loading: false, message: '', error: '' })
+  const eventId = isDatabaseEvent ? event.id.slice(3) : ''
+
+  useEffect(() => {
+    if (!eventId) return
+    fetch(`/api/events/${eventId}/ticket-types`)
+      .then(async (response) => {
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error || 'Tickets are unavailable.')
+        setTicketTypes(result.ticketTypes || [])
+        setSelectedTicket(String(result.ticketTypes?.[0]?.id || ''))
+      })
+      .catch((error) => setBookingState((state) => ({ ...state, error: error.message })))
+  }, [eventId])
+
+  async function reserveTickets() {
+    let token = ''
+    try { token = JSON.parse(window.sessionStorage.getItem('tickethub-session') || '{}').token || '' } catch { /* expired session */ }
+    if (!token) return onNavigate('/login')
+    setBookingState({ loading: true, message: '', error: '' })
+    try {
+      const response = await fetch('/api/bookings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ eventId: Number(eventId), ticketTypeId: Number(selectedTicket), quantity }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Booking could not be completed.')
+      setBookingState({ loading: false, message: `Reserved! Your reference is ${result.booking.reference}.`, error: '' })
+      setTicketTypes((types) => types.map((type) => type.id === Number(selectedTicket)
+        ? { ...type, ticketsAvailable: Math.max(0, type.ticketsAvailable - quantity) } : type))
+    } catch (error) {
+      setBookingState({ loading: false, message: '', error: error.message })
+    }
+  }
+
   if (!event) {
     return (
       <main className="event-not-found">
@@ -996,12 +1059,22 @@ function EventDetailsPage({ event, currentUser, onNavigate }) {
           </div>
           <div className="event-booking-card">
             <div><span className="event-category">TICKETS</span><strong>{event.ticket}</strong></div>
-            {currentUser
-              ? <button className="button button-primary" type="button" disabled>Booking opens soon</button>
-              : <button className="button button-primary" type="button" onClick={() => onNavigate('/login')}>Log in to reserve <span>↗</span></button>}
+            {isDatabaseEvent && currentUser?.role === 'attendee' && ticketTypes.length > 0
+              ? <button className="button button-primary" type="button" onClick={reserveTickets} disabled={bookingState.loading || ticketTypes.find((type) => type.id === Number(selectedTicket))?.ticketsAvailable === 0}>{bookingState.loading ? 'Reserving…' : 'Reserve tickets'} <span>↗</span></button>
+              : currentUser?.role === 'organizer'
+                ? <button className="button button-primary" type="button" onClick={() => onNavigate('/organizer')}>Organizer dashboard</button>
+                : !currentUser
+                  ? <button className="button button-primary" type="button" onClick={() => onNavigate('/login')}>Log in to reserve <span>↗</span></button>
+                  : <button className="button button-primary" type="button" disabled>{isDatabaseEvent ? 'Loading tickets…' : 'Sample event'}</button>}
           </div>
+          {isDatabaseEvent && currentUser?.role === 'attendee' && ticketTypes.length > 0 && <div className="booking-fields">
+            <label>Ticket type<select value={selectedTicket} onChange={(e) => setSelectedTicket(e.target.value)}>{ticketTypes.map((type) => <option key={type.id} value={type.id}>{type.name} · {type.price === 0 ? 'Free' : `₹${type.price}`} ({type.ticketsAvailable} left)</option>)}</select></label>
+            <label>Quantity<select value={quantity} onChange={(e) => setQuantity(Number(e.target.value))}>{Array.from({ length: Math.min(10, ticketTypes.find((type) => type.id === Number(selectedTicket))?.ticketsAvailable || 1) }, (_, i) => <option key={i + 1} value={i + 1}>{i + 1}</option>)}</select></label>
+          </div>}
+          {bookingState.message && <p className="booking-success" role="status">{bookingState.message} <button type="button" onClick={() => onNavigate('/tickets')}>View my tickets</button></p>}
+          {bookingState.error && <p className="form-error" role="alert">{bookingState.error}</p>}
           {Number.isInteger(event.ticketsAvailable) && <p className="booking-note">{event.ticketsAvailable} tickets currently available</p>}
-          {currentUser && <p className="booking-note">You’re signed in. Online reservations are coming soon.</p>}
+          {!isDatabaseEvent && <p className="booking-note">This is a sample listing. Reservations are available for published organizer events.</p>}
         </div>
       </section>
     </main>
@@ -1368,7 +1441,7 @@ function OrganizerDashboard({ user, onNavigate }) {
           <h1>Let’s bring people together, {user.name.split(' ')[0]}.</h1>
           <p>Manage your events and keep an eye on ticket availability.</p>
         </div>
-        <button className="button button-primary" type="button" onClick={startNewEvent}>Create an event <span aria-hidden="true">↗</span></button>
+        <div className="organizer-heading-actions"><button className="button button-quiet" type="button" onClick={() => onNavigate('/organizer/check-in')}>Check in guests</button><button className="button button-primary" type="button" onClick={startNewEvent}>Create an event <span aria-hidden="true">↗</span></button></div>
       </div>
 
       <section className="organizer-stats" aria-label="Event summary">
@@ -1424,6 +1497,7 @@ function OrganizerDashboard({ user, onNavigate }) {
                 <div className="organizer-event-main"><span className={`organizer-status organizer-status-${event.status}`}>{event.status}</span><h3>{event.title}</h3><p>{event.venue} · {event.city}</p><small>{new Date(event.startsAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</small></div>
                 <div className="organizer-ticket-count"><strong>{event.ticketsSold}<span> / {event.ticketCapacity}</span></strong><small>tickets reserved</small><small>{event.ticketsAvailable} available · ₹{event.ticketPrice.toFixed(2)}</small></div>
                 <div className="organizer-row-actions">
+                  <button type="button" onClick={() => onNavigate(`/organizer/events/${event.id}/registrations`)}>Registrations</button>
                   {event.status !== 'cancelled' && <button type="button" onClick={() => startEditing(event)}>Edit</button>}
                   {event.status !== 'cancelled' && <button className="organizer-cancel-action" type="button" onClick={() => cancelEvent(event)}>Cancel event</button>}
                 </div>
@@ -1434,6 +1508,135 @@ function OrganizerDashboard({ user, onNavigate }) {
       </section>
     </main>
   )
+}
+
+function getStoredToken() {
+  try {
+    return JSON.parse(window.sessionStorage.getItem('tickethub-session') || '{}').token || ''
+  } catch {
+    return ''
+  }
+}
+
+function CheckInPage({ onNavigate }) {
+  const [qrToken, setQrToken] = useState('')
+  const [state, setState] = useState({ loading: false, message: '', error: '', ticket: null })
+  const [cameraMessage, setCameraMessage] = useState('')
+  const [isCameraOpen, setIsCameraOpen] = useState(false)
+  const videoRef = useRef(null)
+  const streamRef = useRef(null)
+  const frameRef = useRef(null)
+
+  function stopCamera() {
+    if (frameRef.current) window.cancelAnimationFrame(frameRef.current)
+    frameRef.current = null
+    streamRef.current?.getTracks().forEach((track) => track.stop())
+    streamRef.current = null
+    setIsCameraOpen(false)
+  }
+
+  useEffect(() => () => stopCamera(), [])
+
+  async function submitCheckIn(value = qrToken) {
+    const token = getStoredToken()
+    if (!token) return onNavigate('/login')
+    const candidate = value.trim()
+    if (!candidate) return setState({ loading: false, message: '', error: 'Enter a ticket code or scan a QR ticket.', ticket: null })
+    setState({ loading: true, message: '', error: '', ticket: null })
+    try {
+      const response = await fetch('/api/organizer/check-in', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ qrToken: candidate }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Check-in could not be completed.')
+      setState({ loading: false, message: result.message, error: '', ticket: result.ticket })
+      setQrToken('')
+    } catch (error) {
+      setState({ loading: false, message: '', error: error.message, ticket: null })
+    }
+  }
+
+  async function startCamera() {
+    if (!navigator.mediaDevices?.getUserMedia || !window.BarcodeDetector) {
+      setCameraMessage('Camera QR scanning is not available in this browser. Paste the ticket code below instead.')
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+      streamRef.current = stream
+      setIsCameraOpen(true)
+      setCameraMessage('Point the camera at a Tixora ticket QR code.')
+      window.requestAnimationFrame(async () => {
+        const video = videoRef.current
+        if (!video) return
+        video.srcObject = stream
+        await video.play()
+        const detector = new window.BarcodeDetector({ formats: ['qr_code'] })
+        const scan = async () => {
+          if (!streamRef.current || !videoRef.current) return
+          try {
+            const codes = await detector.detect(videoRef.current)
+            if (codes[0]?.rawValue) {
+              const value = codes[0].rawValue
+              stopCamera()
+              setQrToken(value)
+              submitCheckIn(value)
+              return
+            }
+          } catch { /* Try another frame. */ }
+          frameRef.current = window.requestAnimationFrame(scan)
+        }
+        scan()
+      })
+    } catch {
+      setCameraMessage('We could not access the camera. Allow camera access or paste the ticket code instead.')
+      stopCamera()
+    }
+  }
+
+  return <main className="checkin-page">
+    <button className="back-link" type="button" onClick={() => onNavigate('/organizer')}><span>←</span> Organizer dashboard</button>
+    <div className="checkin-heading"><p className="eyebrow"><span className="eyebrow-line" /> EVENT ENTRY</p><h1>Check in a guest</h1><p>Scan a Tixora ticket QR code or enter its code. Every ticket can be used once.</p></div>
+    <section className="checkin-panel">
+      <div className="checkin-camera">{isCameraOpen ? <video ref={videoRef} muted playsInline /> : <span aria-hidden="true">▣</span>}</div>
+      <div className="checkin-form-wrap"><h2>Ticket verification</h2><p>Only tickets for events you organize can be checked in.</p><button className="button button-quiet" type="button" onClick={isCameraOpen ? stopCamera : startCamera}>{isCameraOpen ? 'Stop camera' : 'Open camera scanner'}</button>{cameraMessage && <p className="booking-note">{cameraMessage}</p>}
+        <form className="checkin-form" onSubmit={(event) => { event.preventDefault(); submitCheckIn() }}><label>Ticket QR code<input value={qrToken} onChange={(event) => setQrToken(event.target.value)} placeholder="Paste ticket code" autoComplete="off" /></label><button className="button button-primary" type="submit" disabled={state.loading}>{state.loading ? 'Verifying…' : 'Check in ticket'}</button></form>
+        {state.message && <div className="checkin-result success" role="status"><strong>{state.message}</strong><p>{state.ticket?.attendeeName} · {state.ticket?.eventTitle}</p></div>}
+        {state.error && <div className="checkin-result error" role="alert"><strong>Couldn’t check in</strong><p>{state.error}</p></div>}
+      </div>
+    </section>
+  </main>
+}
+
+function RegistrationsPage({ onNavigate }) {
+  const eventId = window.location.pathname.match(/^\/organizer\/events\/(\d+)\/registrations$/)?.[1]
+  const [data, setData] = useState({ event: null, registrations: [] })
+  const [state, setState] = useState({ loading: true, error: '' })
+
+  useEffect(() => {
+    const token = getStoredToken()
+    if (!eventId || !token) return
+    fetch(`/api/organizer/events/${eventId}/registrations`, { headers: { Authorization: `Bearer ${token}` } })
+      .then(async (response) => {
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error || 'Could not load registrations.')
+        setData(result)
+      })
+      .catch((error) => setState({ loading: false, error: error.message }))
+      .finally(() => setState((current) => ({ ...current, loading: false })))
+  }, [eventId])
+
+  const seatsReserved = data.registrations.reduce((total, item) => total + item.ticketCount, 0)
+  const checkedIn = data.registrations.reduce((total, item) => total + item.checkedInCount, 0)
+  return <main className="registrations-page">
+    <button className="back-link" type="button" onClick={() => onNavigate('/organizer')}><span>←</span> Organizer dashboard</button>
+    <div className="registrations-heading"><p className="eyebrow"><span className="eyebrow-line" /> GUEST LIST</p><h1>{data.event?.title || 'Registrations'}</h1>{data.event && <p>{data.event.venue} · {data.event.city}</p>}</div>
+    {state.loading && <p className="tickets-state">Loading registration list…</p>}
+    {state.error && <div className="organizer-error" role="alert"><p>{state.error}</p><button type="button" onClick={() => window.location.reload()}>Try again</button></div>}
+    {!state.loading && !state.error && <><section className="registration-summary"><article><span>BOOKINGS</span><strong>{data.registrations.length}</strong></article><article><span>TICKETS RESERVED</span><strong>{seatsReserved}</strong></article><article><span>CHECKED IN</span><strong>{checkedIn}</strong></article></section>{data.registrations.length === 0 ? <div className="tickets-empty"><span>✦</span><h2>No registrations yet</h2><p>Bookings for this event will appear here.</p></div> : <div className="registration-list">{data.registrations.map((registration) => <article className="registration-row" key={registration.id}><div><strong>{registration.attendee.name}</strong><p>{registration.attendee.email}</p><small>{registration.reference} · {registration.ticketType}</small></div><div className="registration-count"><strong>{registration.checkedInCount} / {registration.ticketCount}</strong><small>checked in</small></div><span className={`registration-status ${registration.checkedInCount === registration.ticketCount ? 'complete' : ''}`}>{registration.status}</span></article>)}</div>}</>}
+  </main>
 }
 
 function emptyOrganizerEventForm() {
@@ -1456,12 +1659,59 @@ function AccountPage({ user, onNavigate }) {
         <p>Your {isOrganizer ? 'organizer' : 'attendee'} space is ready. Let’s make a good plan.</p>
         <div className="account-actions">
           <button className="button button-primary" type="button" onClick={() => onNavigate('/')}>{isOrganizer ? 'Explore events' : 'Find an event'} <span>↗</span></button>
+          {!isOrganizer && <button className="button button-dark" type="button" onClick={() => onNavigate('/tickets')}>My tickets <span>↗</span></button>}
           {isOrganizer && <button className="button button-dark" type="button" onClick={() => onNavigate('/organizer')}>Open organizer dashboard <span>↗</span></button>}
         </div>
       </div>
       <div className="account-panel"><div className="account-panel-icon">{isOrganizer ? '↗' : '✦'}</div><div><span className="event-category">YOUR ACCOUNT</span><h2>{isOrganizer ? 'Ready to bring people together?' : 'Your next favourite memory is out there.'}</h2><p>{isOrganizer ? 'Create and manage listings, edit event details, and track reserved ticket counts.' : 'Browse what’s happening around you and save your spot.'}</p></div></div>
     </main>
   )
+}
+
+function TicketQr({ value }) {
+  const [image, setImage] = useState('')
+  useEffect(() => {
+    let active = true
+    QRCode.toDataURL(value, { width: 180, margin: 1, errorCorrectionLevel: 'M' })
+      .then((data) => { if (active) setImage(data) })
+      .catch(() => {})
+    return () => { active = false }
+  }, [value])
+  return image ? <img className="ticket-qr" src={image} alt="Unique ticket QR code" /> : <span className="ticket-qr-loading">Creating QR…</span>
+}
+
+function MyTicketsPage({ token, onNavigate }) {
+  const [bookings, setBookings] = useState([])
+  const [state, setState] = useState({ loading: true, error: '' })
+  useEffect(() => {
+    let active = true
+    fetch('/api/bookings', { headers: { Authorization: `Bearer ${token}` } })
+      .then(async (response) => {
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error || 'Could not load your tickets.')
+        if (active) setBookings(result.bookings || [])
+      })
+      .catch((error) => { if (active) setState({ loading: false, error: error.message }) })
+      .finally(() => { if (active) setState((current) => ({ ...current, loading: false })) })
+    return () => { active = false }
+  }, [token])
+
+  return <main className="tickets-page">
+    <button className="back-link" type="button" onClick={() => onNavigate('/account')}><span>←</span> My account</button>
+    <div className="tickets-heading"><p className="eyebrow"><span className="eyebrow-line" /> YOUR PLANS</p><h1>My tickets</h1><p>Every seat has its own QR code. Show it at the door.</p></div>
+    {state.loading && <p className="tickets-state">Loading your bookings…</p>}
+    {state.error && <p className="form-error" role="alert">{state.error}</p>}
+    {!state.loading && !state.error && bookings.length === 0 && <div className="tickets-empty"><span>✦</span><h2>No tickets yet</h2><p>Find an event you love and reserve a spot.</p><button className="button button-primary" type="button" onClick={() => onNavigate('/#events')}>Explore events <span>↗</span></button></div>}
+    <div className="ticket-list">{bookings.map((booking) => <article className="booking-ticket-card" key={booking.id}>
+      <div className="booking-ticket-head"><div><span className="event-category">{booking.event.city} · {new Date(booking.event.startsAt).toLocaleDateString('en-IN', { dateStyle: 'medium' })}</span><h2>{booking.event.title}</h2><p>{booking.event.venue}</p></div><span className="booking-status">{booking.status}</span></div>
+      <p className="booking-reference">Booking reference <strong>{booking.reference}</strong></p>
+      <p className="booking-ticket-summary">{booking.ticketType} · {booking.ticketCount} {booking.ticketCount === 1 ? 'ticket' : 'tickets'} · {booking.unitPrice === 0 ? 'Free' : `₹${booking.unitPrice}`}</p>
+      <div className="individual-tickets">{(booking.tickets || []).map((ticket, index) => <div className={`individual-ticket${ticket.isUsed ? ' checked-in' : ''}`} key={ticket.id}>
+        <div><span className="event-category">ADMISSION {String(index + 1).padStart(2, '0')}</span><strong>{ticket.isUsed ? 'Checked in' : booking.ticketType}</strong>{ticket.checkedInAt && <small>Scanned {new Date(ticket.checkedInAt).toLocaleString()}</small>}</div>
+        <TicketQr value={ticket.qrToken} />
+      </div>)}</div>
+    </article>)}</div>
+  </main>
 }
 
 function Footer({ onNavigate }) {
